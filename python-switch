@@ -1,0 +1,213 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+
+: "${PYTHON_SWITCH_HOME:="$HOME/.python-switch"}"
+typeset -g PSWITCH_CHOICE_FILE="$PYTHON_SWITCH_HOME/choice"
+typeset -g PSWITCH_BREW_BIN="/opt/homebrew/bin"
+typeset -g PSWITCH_OFFICIAL_BIN="/usr/local/bin"
+
+_ps_log()  { print -r -- "$*"; }
+_ps_err()  { print -r -- "✗ $*" >&2; }
+_ps_info() { print -r -- "▸ $*"; }
+_ps_ok()   { print -r -- "✓ $*"; }
+
+_ps_ensure_home() {
+  [[ -d "$PYTHON_SWITCH_HOME" ]] || mkdir -p "$PYTHON_SWITCH_HOME"
+}
+
+_ps_valid_choice() {
+  local choice="$1"
+  case "$choice" in
+    brew|official) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_ps_target_dir() {
+  local choice="$1"
+  case "$choice" in
+    brew) print -r -- "$PSWITCH_BREW_BIN" ;;
+    official) print -r -- "$PSWITCH_OFFICIAL_BIN" ;;
+    *) return 1 ;;
+  esac
+}
+
+_ps_read_choice() {
+  if [[ -f "$PSWITCH_CHOICE_FILE" ]]; then
+    local saved
+    saved="$(<"$PSWITCH_CHOICE_FILE")"
+    if _ps_valid_choice "$saved"; then
+      print -r -- "$saved"
+      return
+    fi
+  fi
+  # fallback: detect from current python3 path
+  local current="$(command -v python3 2>/dev/null || true)"
+  if [[ "$current" == "$PSWITCH_BREW_BIN"/* ]]; then
+    print -r -- brew
+  elif [[ "$current" == "$PSWITCH_OFFICIAL_BIN"/* ]]; then
+    print -r -- official
+  else
+    print -r -- brew
+  fi
+}
+
+_ps_write_choice() {
+  local choice="$1"
+  _ps_ensure_home
+  print -r -- "$choice" >| "$PSWITCH_CHOICE_FILE"
+}
+
+_ps_split_path() {
+  local raw="$1"
+  local -a parts
+  parts=(${(s/:/)raw})
+  print -l -- ${parts[@]}
+}
+
+_ps_dedup_path() {
+  local raw="$1"
+  local -a parts result
+  typeset -A seen
+  parts=(${(s/:/)raw})
+  local dir
+  for dir in "${parts[@]}"; do
+    [[ -z "$dir" ]] && continue
+    if (( ! ${+seen[$dir]} )); then
+      result+=("$dir")
+      seen[$dir]=1
+    fi
+  done
+  print -r -- "${(j/:/)result}"
+}
+
+_ps_prepend_unique() {
+  local dir="$1"
+  local base_path="$2"
+  if [[ -z "$dir" ]]; then
+    _ps_dedup_path "$base_path"
+    return
+  fi
+  local -a parts result
+  parts=(${(s/:/)base_path})
+  result=("$dir")
+  local p
+  for p in "${parts[@]}"; do
+    [[ "$p" == "$dir" ]] && continue
+    result+=("$p")
+  done
+  local joined="${(j/:/)result}"
+  local deduped="$(_ps_dedup_path "$joined")"
+  print -r -- "$deduped"
+}
+
+_ps_new_path_for_choice() {
+  local choice="$1"
+  local current_path="$2"
+  local target
+  target="$(_ps_target_dir "$choice")" || return 1
+  _ps_prepend_unique "$target" "$current_path"
+}
+
+_ps_show_status() {
+  local choice="$(_ps_read_choice)"
+  local target="$(_ps_target_dir "$choice")"
+  _ps_info "当前记忆选择：$choice ($target)"
+  if [[ -d "$target" ]]; then
+    _ps_info "目标目录存在"
+  else
+    _ps_err "目标目录不存在：$target"
+  fi
+  local which_py="$(command -v python3 2>/dev/null || echo "<未找到>")"
+  local which_pip="$(command -v pip 2>/dev/null || echo "<未找到>")"
+  echo "python3 -> $which_py"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 --version
+  else
+    echo "python3 --version: <未找到>"
+  fi
+  echo
+  echo "pip -> $which_pip"
+  if command -v pip >/dev/null 2>&1; then
+    pip --version
+  else
+    echo "pip --version: <未找到>"
+  fi
+}
+
+_ps_emit_env() {
+  local quiet="$1"
+  local choice="$(_ps_read_choice)"
+  local new_path="$(_ps_new_path_for_choice "$choice" "$PATH")"
+  local escaped_path="${new_path//\"/\\\"}"
+  (( quiet )) || echo "# python-switch env ($choice)"
+  echo "export PATH=\"$escaped_path\""
+  echo "hash -r 2>/dev/null || true"
+}
+
+_ps_select() {
+  local choice="$1"
+  local apply_now="$2"
+  if ! _ps_valid_choice "$choice"; then
+    _ps_err "无效选择：$choice (可选 brew | official)"
+    exit 1
+  fi
+  _ps_write_choice "$choice"
+  _ps_ok "已保存首选 Python 来源：$choice"
+  if (( apply_now )); then
+    _ps_emit_env 1
+  else
+    echo
+    echo "提示：运行 \`eval \"\$(python-switch env)\"\` 或重新加载 shell 应用到当前会话。"
+  fi
+  echo
+  _ps_show_status
+}
+
+_ps_usage() {
+  cat <<'H'
+用法：
+  python-switch brew             # 使用 Homebrew 的 Python (/opt/homebrew/bin)
+  python-switch official         # 使用官方安装在 /usr/local/bin 的 Python
+  python-switch status           # 查看当前选择与 Python/Pip 信息
+  python-switch env [--quiet]    # 输出需要执行的 PATH 更新命令
+  python-switch help             # 查看帮助
+
+常用场景：
+  python-switch brew             # 保存选择
+  eval "$(python-switch env)"    # 让当前 shell 立即生效
+
+安装完成后，install.sh 会自动在 ~/.zshrc 中加入一次性配置，使每次启动 shell 时自动应用保存的选择。
+H
+}
+
+command="${1:-help}"
+shift 2>/dev/null || true
+
+case "$command" in
+  brew)
+    _ps_select brew 0
+    ;;
+  official)
+    _ps_select official 0
+    ;;
+  status)
+    _ps_show_status
+    ;;
+  env)
+    quiet=0
+    if [[ "${1:-}" == "--quiet" || "${1:-}" == "-q" ]]; then
+      quiet=1
+    fi
+    _ps_emit_env "$quiet"
+    ;;
+  help|-h|--help)
+    _ps_usage
+    ;;
+  *)
+    _ps_err "未知命令：$command"
+    echo
+    _ps_usage
+    exit 1
+    ;;
+esac
